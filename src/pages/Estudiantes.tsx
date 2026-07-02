@@ -46,10 +46,12 @@ const Estudiantes = () => {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [asistenciaModalOpen, setAsistenciaModalOpen] = useState(false);
   const [downloadingModuloId, setDownloadingModuloId] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<string | null>(null);
   const { toast } = useToast();
 
   const handleDownloadModuloZip = async (moduloId: string, moduloTitulo: string) => {
     setDownloadingModuloId(moduloId);
+    setDownloadProgress("Preparando…");
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData.session?.access_token;
@@ -77,59 +79,92 @@ const Estudiantes = () => {
 
       // El ZIP se arma en el navegador: la Edge Function solo devuelve URLs
       // firmadas, porque generar el ZIP en el servidor excedía su límite de CPU
-      // y producía archivos truncados/corruptos.
-      const entries: Record<string, [Uint8Array, { level: 0 }]> = {};
+      // y producía archivos truncados/corruptos. Se divide en partes de ~1GB
+      // porque el extractor nativo de Windows falla con ZIPs muy grandes y
+      // así se limita también la memoria usada por el navegador.
+      const PART_CAP = 1024 * 1024 * 1024;
+      const MAX_FILE = 3.8 * 1024 * 1024 * 1024;
+      const now = new Date();
+      const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}.${String(now.getMinutes()).padStart(2, "0")}`;
+      const baseZipName = `entregables-${moduloTitulo.replace(/[^\w\s-]/g, "").trim()} ${stamp}`;
+
       const failed: string[] = [...(payload.errores || [])];
-      let next = 0;
-      const workers = Array.from({ length: Math.min(4, files.length) }, async () => {
-        while (next < files.length) {
-          const file = files[next++];
+      let done = 0;
+      let includedTotal = 0;
+      let partNum = 0;
+
+      const saveZip = (entries: Record<string, [Uint8Array, { level: 0 }]>, isLast: boolean) => {
+        partNum++;
+        setDownloadProgress(`Comprimiendo${partNum > 1 || !isLast ? ` parte ${partNum}` : ""}…`);
+        const zipped = zipSync(entries);
+        const blob = new Blob([zipped], { type: "application/zip" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        const suffix = partNum > 1 || !isLast ? ` (parte ${partNum})` : "";
+        a.href = url;
+        a.download = `${baseZipName}${suffix}.zip`;
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      };
+
+      let entries: Record<string, [Uint8Array, { level: 0 }]> = {};
+      let partBytes = 0;
+      let partCount = 0;
+
+      const flushPart = (isLast: boolean) => {
+        if (Object.keys(entries).length === 0) return;
+        saveZip(entries, isLast);
+        includedTotal += partCount;
+        entries = {};
+        partBytes = 0;
+        partCount = 0;
+      };
+
+      for (let i = 0; i < files.length; i += 4) {
+        const batch = files.slice(i, i + 4);
+        const results = await Promise.all(batch.map(async (file) => {
           try {
             const r = await fetch(file.url);
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            entries[file.name] = [new Uint8Array(await r.arrayBuffer()), { level: 0 }];
+            const data = new Uint8Array(await r.arrayBuffer());
+            if (data.byteLength > MAX_FILE) throw new Error("archivo supera 4GB");
+            return { name: file.name, data };
           } catch (err: any) {
             failed.push(`${file.name}: ${err.message}`);
+            return null;
           }
+        }));
+        for (const r of results) {
+          if (!r) continue;
+          if (partBytes > 0 && partBytes + r.data.byteLength >= PART_CAP) flushPart(false);
+          entries[r.name] = [r.data, { level: 0 }];
+          partBytes += r.data.byteLength;
+          partCount++;
+          if (partBytes >= PART_CAP) flushPart(false);
         }
-      });
-      await Promise.all(workers);
-
-      const included = Object.keys(entries).length;
-      if (included === 0) {
-        throw new Error(`No se pudo descargar ningún archivo. ${failed.slice(0, 3).join("; ")}`);
+        done += batch.length;
+        setDownloadProgress(`Descargando ${Math.min(done, files.length)}/${files.length}…`);
       }
-      if (failed.length > 0) {
+      if (failed.length > 0 && (includedTotal > 0 || partCount > 0)) {
         entries[`${payload.modulo}/archivos-no-incluidos.txt`] = [
           strToU8(`Algunos archivos no pudieron incluirse:\n${failed.join("\n")}\n`),
           { level: 0 },
         ];
       }
+      flushPart(true);
 
-      // El formato ZIP estándar (sin Zip64) no soporta más de 4GB
-      const totalBytes = Object.values(entries).reduce((sum, [data]) => sum + data.byteLength, 0);
-      if (totalBytes > 3.8 * 1024 * 1024 * 1024) {
-        throw new Error("Los entregables superan 4GB, demasiado para un solo ZIP. Contacta soporte para descargarlos por tarea.");
+      if (includedTotal === 0) {
+        throw new Error(`No se pudo descargar ningún archivo. ${failed.slice(0, 3).join("; ")}`);
       }
-
-      const zipped = zipSync(entries);
-      const blob = new Blob([zipped], { type: "application/zip" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      const now = new Date();
-      const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}.${String(now.getMinutes()).padStart(2, "0")}`;
-      a.href = url;
-      a.download = `entregables-${moduloTitulo.replace(/[^\w\s-]/g, "").trim()} ${stamp}.zip`;
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      URL.revokeObjectURL(url);
       toast({
         title: "Descarga lista",
-        description: `ZIP creado con ${included} archivo${included === 1 ? "" : "s"}${failed.length ? ` (${failed.length} no incluidos, ver archivos-no-incluidos.txt)` : ""}`,
+        description: `${partNum === 1 ? "ZIP creado" : `${partNum} ZIPs creados`} con ${includedTotal} archivo${includedTotal === 1 ? "" : "s"}${failed.length ? ` (${failed.length} no incluidos, ver archivos-no-incluidos.txt)` : ""}`,
       });
     } catch (e: any) {
       toast({ title: "Error al descargar", description: e.message, variant: "destructive" });
     } finally {
       setDownloadingModuloId(null);
+      setDownloadProgress(null);
     }
   };
 
@@ -544,7 +579,9 @@ const Estudiantes = () => {
                     {downloadingModuloId === modulo.id
                       ? <Loader2 className="h-4 w-4 animate-spin mr-2" />
                       : <Archive className="h-4 w-4 mr-2" />}
-                    Descargar entregables (ZIP)
+                    {downloadingModuloId === modulo.id
+                      ? (downloadProgress || "Preparando…")
+                      : "Descargar entregables (ZIP)"}
                   </Button>
                 )}
               </div>
