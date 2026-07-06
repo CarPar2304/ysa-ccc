@@ -11,18 +11,23 @@ const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const BUCKET = "entregas";
 const SIGNED_URL_TTL_SECONDS = 3600;
 
-function sanitize(name: string): string {
+// Nombres seguros para el extractor nativo de Windows: sin caracteres
+// prohibidos, sin punto/espacio final y con longitud acotada (las rutas
+// internas del ZIP + la carpeta de extracción no deben acercarse a los
+// 260 caracteres de MAX_PATH o Windows rechaza el ZIP completo).
+function winSafe(name: string, max: number, fallback = "sin_nombre"): string {
   return (name || "")
-    .replace(/[\\/:*?"<>|\r\n]+/g, " ")
+    .replace(/[\\/:*?"<>|\x00-\x1f\r\n]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 120) || "sin_nombre";
+    .slice(0, max)
+    .replace(/[. ]+$/, "") || fallback;
 }
 
 function splitExt(filename: string): { base: string; ext: string } {
-  const idx = filename.lastIndexOf(".");
-  if (idx <= 0) return { base: filename, ext: "" };
-  return { base: filename.slice(0, idx), ext: filename.slice(idx) };
+  const m = (filename || "").match(/^(.*)\.([A-Za-z0-9]{1,8})\s*$/);
+  if (!m) return { base: (filename || "").trim(), ext: "" };
+  return { base: m[1], ext: `.${m[2].toLowerCase()}` };
 }
 
 function extractPath(urlOrPath: string): string {
@@ -105,26 +110,30 @@ Deno.serve(async (req) => {
       if (n) memberMap.set(m.user_id, n);
     }
 
-    const moduloName = sanitize(modulo.titulo);
+    const moduloName = winSafe(modulo.titulo, 60);
     const usedNames = new Set<string>();
 
     // Build the list of files, with a unique entry name inside the ZIP for each one.
     // The ZIP itself is assembled in the browser: this function only returns
     // short-lived signed URLs, so it never hits the Edge Function CPU limit.
+    // Structure: Tarea/Emprendimiento - archivo.ext (no top-level module folder:
+    // the ZIP filename already carries the module, and Windows rejects ZIPs
+    // whose internal paths get close to MAX_PATH when extracted).
     type FileEntry = { name: string; path: string };
     const fileEntries: FileEntry[] = [];
     for (const tarea of tareas) {
       const tareaEntregas = entregas.filter((e) => e.tarea_id === tarea.id);
       if (tareaEntregas.length === 0) continue;
-      const tareaName = sanitize(tarea.titulo);
+      const tareaName = winSafe(tarea.titulo, 50);
       for (const ent of tareaEntregas) {
         const archivos = Array.isArray(ent.archivos_urls) ? ent.archivos_urls as { name: string; url: string }[] : [];
-        const empNombre = sanitize(ownerMap.get(ent.user_id) || memberMap.get(ent.user_id) || "sin_emprendimiento");
+        const empNombre = winSafe(ownerMap.get(ent.user_id) || memberMap.get(ent.user_id) || "", 40, "sin_emprendimiento");
         for (const archivo of archivos) {
           if (!archivo?.url) continue;
           const path = extractPath(archivo.url);
-          const { ext } = splitExt(archivo.name || path.split("/").pop() || "");
-          const baseName = `${moduloName} - ${tareaName} - ${empNombre}`;
+          const { base, ext } = splitExt(archivo.name || path.split("/").pop() || "");
+          const origBase = winSafe(base, 24, "");
+          const baseName = origBase ? `${empNombre} - ${origBase}` : empNombre;
           let finalName = `${baseName}${ext}`;
           let uniqueKey = `${tareaName}/${finalName}`;
           let counter = 2;
@@ -134,7 +143,7 @@ Deno.serve(async (req) => {
             counter++;
           }
           usedNames.add(uniqueKey);
-          fileEntries.push({ name: `${moduloName}/${tareaName}/${finalName}`, path });
+          fileEntries.push({ name: uniqueKey, path });
         }
       }
     }

@@ -146,7 +146,7 @@ const Estudiantes = () => {
         setDownloadProgress(`Descargando ${Math.min(done, files.length)}/${files.length}…`);
       }
       if (failed.length > 0 && (includedTotal > 0 || partCount > 0)) {
-        entries[`${payload.modulo}/archivos-no-incluidos.txt`] = [
+        entries["archivos-no-incluidos.txt"] = [
           strToU8(`Algunos archivos no pudieron incluirse:\n${failed.join("\n")}\n`),
           { level: 0 },
         ];
