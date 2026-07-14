@@ -569,7 +569,7 @@ const Estudiantes = () => {
                     {modulo.total_clases} clases • Progreso promedio: {modulo.progreso_promedio}%
                   </CardDescription>
                 </div>
-                {isAdmin && (
+                {hasAccess && (
                   <Button
                     size="sm"
                     variant="outline"
